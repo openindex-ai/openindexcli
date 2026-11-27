@@ -1,6 +1,6 @@
 {
   "name": "@openindex/openindexcli",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Multi-chain CLI for username-based crypto transfers and encrypted messaging",
   "main": "dist/index.js",
   "bin": {
