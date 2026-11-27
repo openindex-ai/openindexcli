@@ -12,5 +12,6 @@ Use `$ARGUMENTS` as the inbox username if provided; otherwise pass the literal
 npx @openindex/openindexcli get-messages <username>
 ```
 
-Then summarize each message: who it is from and the decrypted contents. If there
-are none, say so plainly.
+Then summarize each message: who it is from and the decrypted contents. Group messages
+and invitations are tagged with the group name in brackets, e.g. `[team]`. If there
+are none, say so plainly; mention any warning about ignored forged messages.

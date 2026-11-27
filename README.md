@@ -97,28 +97,32 @@ npx @openindex/openindexcli get-messages alice
 
 ### Group Messaging
 
-Create encrypted group chats with Sender Keys protocol for efficient multi-party communication.
+End-to-end encrypted group chats of up to 50 members.
 
 ```bash
-npx @openindex/openindexcli create-group <groupName> <creator> <member2> ...  # Create group (creator first, then members)
-npx @openindex/openindexcli group-send <groupName> <message>                  # Send message to group
-npx @openindex/openindexcli leave-group <groupName>                           # Leave group and trigger key rotation
+npx @openindex/openindexcli create-group <groupName> <you> <member2> ...  # Create group (yourself first, then members)
+npx @openindex/openindexcli group-send <group> <message>                  # Send to every member (group name or id)
+npx @openindex/openindexcli leave-group <group>                           # Leave; members stop sending to you
+npx @openindex/openindexcli groups                                        # List your groups
+npx @openindex/openindexcli get-messages <you> [--group <group>]          # Your inbox, group messages included
 
-# Example: Create a group with alice as creator, bob and charlie as members
+# Example: alice creates a group with bob and charlie
 npx @openindex/openindexcli create-group team alice bob charlie
 
-# Example: Send a message to the group
+# Example: bob reads the invitation in his inbox, then posts
+npx @openindex/openindexcli get-messages bob
 npx @openindex/openindexcli group-send team "Hello everyone!"
 
-# Example: Leave the group (remaining members will rotate keys)
+# Example: leave the group
 npx @openindex/openindexcli leave-group team
 ```
 
-**How it works:**
-- Creator distributes Sender Keys to all members via E2EE
-- Each member has their own chain key for forward secrecy
-- When a member leaves, remaining members rotate keys automatically
-- Group inbox is blinded (server doesn't know the group name)
+**How it works (groups v2):**
+- Every group message is an ordinary end-to-end encrypted, signed direct message to each member: no shared key to leak or rotate
+- Only the creator's signature can create a group; only members can post or leave; forged or outside messages are ignored (and forged signatures reported)
+- Leaving takes effect as soon as the others read their inbox: nothing new is encrypted to you after that
+- Groups are identified by a random id, so two groups can share a name (`groups` shows the ids; pass one when a name is ambiguous)
+- Groups created with CLI 1.1.0 or earlier (v1) are not carried over: recreate them
 
 ### Cryptographic Operations
 
@@ -175,15 +179,15 @@ npx @openindex/openindexcli get-messages alice
 ```bash
 # Alice creates a group with bob and charlie (space-separated usernames)
 npx @openindex/openindexcli create-group project-team alice bob charlie
-# Alice's Sender Key is distributed to bob and charlie via E2EE
+# bob and charlie each get a signed, encrypted invitation
 
 # Any member can send messages to the group
 npx @openindex/openindexcli group-send project-team "Meeting at 3pm tomorrow"
 
-# Members retrieve group messages
-npx @openindex/openindexcli get-messages project-team
+# Members read their own inbox (the invitation, then the group's messages)
+npx @openindex/openindexcli get-messages bob --group project-team
 
-# When someone leaves, keys are automatically rotated
+# Leave the group
 npx @openindex/openindexcli leave-group project-team
 ```
 

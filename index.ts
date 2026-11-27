@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 import { ethers } from "ethers";
-import { randomBytes, createCipheriv } from 'crypto';
+import { randomBytes } from 'crypto';
 import EthCrypto from 'eth-crypto';
 import { Command } from "commander";
 import * as dotenv from "dotenv";
 import tokenRegistryData from './tokens.json' with { type: 'json' };
-import { nextKey, redistributeKeys } from './lib/group.js';
-import { saveGroup, loadGroup, deleteGroup } from './lib/local.js';
 import { CHAIN_CONFIGS, API_BASE_URL } from './lib/constants.js';
-import { hashUsername, hashGroupId } from './lib/helpers.js';
+import { fetchInbox, lookupUser, openEnvelope, post, seal } from './lib/envelope.js';
+import {
+  MAX_GROUP_MEMBERS, MAX_GROUP_NAME, MAX_GROUP_TEXT, applyGroupOp, findGroups, groupKey, groupPayload,
+  loadGroupStore, parseGroupOp, resolveActiveGroup, saveGroupStore, validGroupName, validUsername,
+  type GroupEvent, type GroupRecord,
+} from './lib/groups.js';
 
 dotenv.config();
 
@@ -676,6 +679,43 @@ program
   });
 
 
+// --- Messaging helpers ---
+
+/** The registered user, or an error naming the username. */
+async function requireUser(username: string) {
+  const user = await lookupUser(username);
+  if (!user) throw new Error(`User "@${username}" not found.`);
+  return user;
+}
+
+/** Fails unless `privateKey` is the key registered for `username` (else recipients reject what it signs). */
+async function assertOwnKey(privateKey: string, username: string) {
+  const user = await requireUser(username);
+  const address = new ethers.Wallet(privateKey).address.toLowerCase();
+  if (user.address !== address) {
+    throw new Error(`@${username} is registered to a different key than the one you are using.`);
+  }
+  return user;
+}
+
+/** Seal and post one payload to each recipient; returns the usernames it could not be delivered to. */
+async function fanOut(privateKey: string, recipients: string[], payload: Record<string, unknown>) {
+  const failed: string[] = [];
+  for (const username of recipients) {
+    try {
+      await post(await seal(privateKey, await requireUser(username), payload));
+    } catch (error: any) {
+      failed.push(`@${username} (${error.message})`);
+    }
+  }
+  return failed;
+}
+
+function fail(error: any) {
+  console.error("❌ Error:", error.message);
+  process.exitCode = 1;
+}
+
 // --- COMMAND: Send Signed & Encrypted Message ---
 program
   .command("send-message <senderUsername> <toUsername> <message>")
@@ -684,342 +724,223 @@ program
   .action(async (senderUsername, toUsername, message, options) => {
     try {
       const privateKey = getPrivateKey(options);
-      // 1. Discovery: Get recipient's public key
-      const keyResp = await fetch(`${API_BASE_URL}/cli/user/${toUsername}`);
-      const { publicKey: recipientPubKey } = await keyResp.json();
+      const from = normalizeUsername(senderUsername);
+      const to = normalizeUsername(toUsername);
+      await assertOwnKey(privateKey, from);
+      const recipient = await requireUser(to);
 
-      // 2. Double Envelope: Wrap the message and sender metadata in JSON
-      const innerPayload = JSON.stringify({
-        text: message,
-        senderId: senderUsername,
-        createdAt: Date.now()
-      });
+      // Inner envelope: text + sender, encrypted to the recipient, ciphertext signed by the sender
+      const envelope = await seal(privateKey, recipient, { text: message, senderId: from, createdAt: Date.now() });
+      await post(envelope);
 
-      // 3. Encrypt the entire JSON object
-      const encrypted = await EthCrypto.encryptWithPublicKey(recipientPubKey, innerPayload);
-      const encryptedString = EthCrypto.cipher.stringify(encrypted);
-
-      // 4. Sign the ciphertext for integrity
-      const wallet = new ethers.Wallet(privateKey);
-      const signature = await wallet.signMessage(encryptedString);
-
-      // 5. Blind the Recipient for the server
-      const blindedRecipient = hashUsername(toUsername);
-
-      // 6. POST to server
-      await fetch(`${API_BASE_URL}/cli/send`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          recipientHash: blindedRecipient, // Server doesn't know who this is
-          message: encryptedString,
-          signature: signature
-        }),
-      });
-
-      console.log(`✅ Message sent to inbox ${blindedRecipient.slice(0, 8)}...`);
+      console.log(`✅ Message sent to inbox ${envelope.recipientHash.slice(0, 8)}...`);
     } catch (error: any) {
-      console.error("❌ Error:", error.message);
+      fail(error);
     }
   });
 
+// --- COMMAND: Read Messages (DMs and groups) ---
 program
-  .command("get-messages <name>")
-  .description("Fetch and unwrap messages from your inbox or a group inbox")
+  .command("get-messages <username>")
+  .description("Fetch, verify and decrypt your inbox: direct messages and group messages (newest first)")
   .option("-k, --key <privateKey>", "Private key (or set OPENINDEX_PRIVATE_KEY)")
-  .action(async (name, options) => {
+  .option("-g, --group <group>", "Only show messages of this group (name or id)")
+  .action(async (username, options) => {
     try {
       const privateKey = getPrivateKey(options);
+      const me = normalizeUsername(username);
+      const meAddress = new ethers.Wallet(privateKey).address.toLowerCase();
 
-      // Check if this is a group or a username
-      const group = loadGroup(name);
-      const inboxId = group ? group.groupInboxId : hashUsername(name);
-      const isGroup = !!group;
+      const inbox = await fetchInbox(me);
+      const opened = [];
+      let forged = 0;
+      for (const msg of inbox) {
+        const o = await openEnvelope(privateKey, msg);
+        if (o.kind === "forged") forged++;
+        if (o.kind === "ok") opened.push(o);
+      }
+      // Oldest first, so the state of each group is built up in arrival order
+      opened.sort((a, b) => a.receivedAt - b.receivedAt);
 
-      const response = await fetch(`${API_BASE_URL}/cli/messages/${inboxId}`);
-      const messages = await response.json();
-
-      for (const msg of messages) {
-        if (!msg.message) {
-          continue;
-        }
-
-        // Group messages use symmetric encryption (AES-256-GCM)
-        if (isGroup) {
-          try {
-            // Group message format: iv:authTag:ciphertext
-            const [ivHex, authTagHex, ciphertext] = msg.message.split(':');
-            if (!ivHex || !authTagHex || !ciphertext) {
-              continue; // Not a valid group message format
-            }
-
-            // Get the sender's chain key from the group
-            const senderKey = group.memberKeys?.[msg.senderId];
-            if (!senderKey) {
-              continue; // Unknown sender
-            }
-
-            // Derive the message key using the same ratchet logic
-            const chainKeyBuf = Buffer.from(senderKey, 'hex');
-            const { messageKey } = nextKey(chainKeyBuf);
-
-            // Decrypt with AES-256-GCM
-            const { createDecipheriv } = await import('crypto');
-            const decipher = createDecipheriv('aes-256-gcm', messageKey, Buffer.from(ivHex, 'hex'));
-            decipher.setAuthTag(Buffer.from(authTagHex, 'hex'));
-
-            let decrypted = decipher.update(ciphertext, 'hex', 'utf8');
-            decrypted += decipher.final('utf8');
-
-            const { text, senderId, createdAt } = JSON.parse(decrypted);
-            const date = new Date(createdAt).toLocaleString();
-            console.log(`\n${msg.id} [${date}] From ${senderId}:`);
-            console.log(`> ${text}`);
-          } catch {
-            // Skip messages we can't decrypt
-            continue;
-          }
-          continue;
-        }
-
-        // Regular messages use asymmetric encryption (E2EE)
-        // 1. Decrypt the Envelope
-        const payload = EthCrypto.cipher.parse(msg.message);
-        const decryptedJson = await EthCrypto.decryptWithPrivateKey(privateKey, payload);
-        const { text, senderId, createdAt, ...data } = JSON.parse(decryptedJson);
-
-        // 2. Verify Signature (Authencity check)
-        if (!msg.signature) {
-          continue;
-        }
-        const recoveredAddress = ethers.verifyMessage(msg.message, msg.signature);
-
-        // For GROUP_SETUP messages, senderId is not in the payload - handle silently
-        if (!senderId) {
-          if (data.type === "GROUP_SETUP") {
-            saveGroup(data.groupId, {
-              name: data.groupId,
-              groupInboxId: data.groupInboxId,
-              creator: data.creator,
-              memberKeys: {
-                [data.creator]: data.chainKey
-              },
-              signingKeys: {
-                [data.creator]: data.signingPubKey
-              }
-            });
-          }
-          continue;
-        }
-
-        // Fetch sender's key to confirm address
-        const sKeyResp = await fetch(`${API_BASE_URL}/cli/user/${senderId}`);
-        const { publicKey: sPubKey } = await sKeyResp.json();
-        const expectedAddress = EthCrypto.publicKey.toAddress(sPubKey);
-
-        if (recoveredAddress.toLowerCase() === expectedAddress.toLowerCase()) {
-          // Only display regular text messages (skip admin messages)
-          if (!data.type) {
-            const date = new Date(createdAt).toLocaleString();
-            console.log(`\n${msg.id} [${date}] From ${senderId}:`);
-            console.log(`> ${text}`);
-          }
-        } else if (data.type === "GROUP_LEAVE") {
-          console.log(`\n🚫 ${data.senderId} has left the group "${data.groupId}"`);
-
-          // 1. Load the group data
-          const group = loadGroup(data.groupId);
-          if (!group) return;
-
-          // 2. Remove the member from the local tracking
-          if (group.members) {
-            group.members = group.members.filter((m: string) => m !== data.senderId);
-          }
-          
-          // Remove their specific ratchet keys so we don't try to use them
-          delete group.memberKeys[data.senderId];
-          delete group.signingKeys[data.senderId];
-
-          // 3. KEY ROTATION: Generate a brand new Chain Key
-          // This ensures the person who left cannot decrypt our future messages
-          const newChainKey = randomBytes(32).toString('hex');
-          group.myChainKey = newChainKey;
-
-          // 4. Save the updated group state
-          saveGroup(data.groupId, group);
-
-          // 5. Redistribute the NEW key to the remaining members
-          // We reuse the distribution logic from 'create-group'
-          console.log("🔄 Rotating keys for remaining members...");
-          await redistributeKeys(privateKey, data.groupId, group.members);
-          
-          console.log(`✅ Group "${data.groupId}" is now secure.`);
-        } else {
-          // console.debug("⚠️ Received a message with a forged signature!");
+      // Member lists first: a post can arrive before the invitation that makes sense of it
+      const store = loadGroupStore();
+      const events = new Map<string, GroupEvent>();
+      for (const pass of ["state", "other"] as const) {
+        for (const o of opened) {
+          const op = parseGroupOp(o.payload);
+          if (!op || (op.op === "state") !== (pass === "state")) continue;
+          events.set(o.id, applyGroupOp(store, { me, meAddress, sender: o.senderId, receivedAt: o.receivedAt }, op));
         }
       }
+      saveGroupStore(store);
+
+      let only: GroupRecord[] | null = null;
+      if (options.group) {
+        only = findGroups(store, meAddress, options.group);
+        if (!only.length) throw new Error(`No group "${options.group}" for this key.`);
+      }
+
+      const lines: string[] = [];
+      for (const o of [...opened].reverse()) {
+        const date = new Date(o.createdAt).toLocaleString();
+        const event = events.get(o.id);
+        if (!event) {
+          // A direct message; payloads with a type of their own (v1 group notes, future kinds) are skipped
+          if (only || o.payload.type !== undefined || typeof o.payload.text !== "string") continue;
+          lines.push(`\n${o.id} [${date}] From ${o.senderId}:\n> ${o.payload.text}`);
+          continue;
+        }
+        if (event.kind === "ignored") continue;
+        if (only && !only.includes(event.group)) continue;
+        const tag = `[${event.group.name}]`;
+        if (event.kind === "message") {
+          lines.push(`\n${o.id} [${date}] ${tag} From ${o.senderId}:\n> ${event.text}`);
+        } else if (event.kind === "leave") {
+          lines.push(`\n${o.id} [${date}] ${tag} 👋 @${event.member} left the group`);
+        } else if (event.removedMe) {
+          lines.push(`\n${o.id} [${date}] ${tag} 🚫 @${o.senderId} removed you from the group`);
+        } else {
+          const others = event.members.filter((m) => m !== me).map((m) => `@${m}`).join(", ");
+          lines.push(`\n${o.id} [${date}] ${tag} 📥 @${o.senderId} added you to group "${event.group.name}" (id ${event.group.id.slice(0, 8)}; members: ${others})`);
+        }
+      }
+
+      if (lines.length) console.log(lines.join("\n"));
+      else console.log("📭 No messages.");
+      if (forged) console.log(`\n⚠️  Ignored ${forged} message(s) whose signature does not match the claimed sender.`);
     } catch (error: any) {
-      console.error("❌ Error:", error.message);
+      fail(error);
     }
   });
 
-  program
-    .command("create-group <groupName> <members...>")
-    .description("Create a group and distribute your Sender Key to members")
-    .option("-k, --key <privateKey>", "Private key (or set OPENINDEX_PRIVATE_KEY)")
-    .action(async (groupName, members, options) => {
-      try {
-        const privateKey = getPrivateKey(options);
-        console.log(`Creating group "${groupName}" with ${members.length} members...`);
+// --- COMMAND: Create Group ---
+program
+  .command("create-group <groupName> <members...>")
+  .description("Create an encrypted group: list yourself first, then the other members")
+  .option("-k, --key <privateKey>", "Private key (or set OPENINDEX_PRIVATE_KEY)")
+  .action(async (groupName, members, options) => {
+    try {
+      const privateKey = getPrivateKey(options);
+      if (!validGroupName(groupName)) throw new Error(`Group names are 1-${MAX_GROUP_NAME} characters.`);
+      const all = [...new Set((members as string[]).map(normalizeUsername))];
+      const [me, ...others] = all;
+      if (!me || others.length === 0) throw new Error("List yourself first, then at least one other member.");
+      if (all.length > MAX_GROUP_MEMBERS) throw new Error(`A group has at most ${MAX_GROUP_MEMBERS} members.`);
+      const bad = all.filter((m) => !validUsername(m));
+      if (bad.length) throw new Error(`Invalid username(s): ${bad.join(", ")}`);
 
-        // 1. Generate your unique Sender Key for this group
-        const myChainKey = randomBytes(32).toString('hex');
-        const mySigningKey = EthCrypto.createIdentity(); // New ephemeral signing key
-
-        // Derive creator's public key for unique group inbox ID
-        const creatorPubKey = EthCrypto.publicKeyByPrivateKey(privateKey);
-        const groupInboxId = hashGroupId(groupName, creatorPubKey);
-
-        // 2. Distribute to each member via their 1-on-1 "Envelope"
-        for (const member of members) {
-          console.log(`Distributing key to ${member}...`);
-
-          // Fetch member's public key
-          const keyResp = await fetch(`${API_BASE_URL}/cli/user/${member}`);
-          const { publicKey: recipientPubKey } = await keyResp.json();
-
-          // Wrap the group setup info in an E2EE envelope
-          const setupInfo = JSON.stringify({
-            type: "GROUP_SETUP",
-            groupId: groupName,
-            groupInboxId: groupInboxId,
-            creator: members[0],
-            chainKey: myChainKey,
-            signingPubKey: mySigningKey.publicKey
-          });
-
-          const encrypted = await EthCrypto.encryptWithPublicKey(recipientPubKey, setupInfo);
-
-          // Send this to the member's private hashed inbox
-          await fetch(`${API_BASE_URL}/cli/send`, {
-            method: "POST",
-            body: JSON.stringify({
-              recipientHash: hashUsername(member),
-              message: EthCrypto.cipher.stringify(encrypted),
-              signature: await new ethers.Wallet(privateKey).signMessage(EthCrypto.cipher.stringify(encrypted))
-            })
-          });
-        }
-
-        // 3. Save group state locally (first member is the creator)
-        const groupData = {
-          name: groupName,
-          groupInboxId: groupInboxId,
-          creator: members[0],
-          myChainKey: myChainKey,
-          mySigningKey: mySigningKey.privateKey,
-          members: members
-        };
-        saveGroup(groupName, groupData);
-
-        console.log(`✅ Group "${groupName}" created and keys distributed!`);
-      } catch (error: any) {
-        console.error("❌ Failed to create group:", error.message);
+      const myUser = await lookupUser(me);
+      const meAddress = new ethers.Wallet(privateKey).address.toLowerCase();
+      if (!myUser || myUser.address !== meAddress) {
+        throw new Error(`The first member must be you: @${me} ${myUser ? "is registered to a different key" : "is not registered"}.`);
       }
-    });
+      const missing = [];
+      for (const m of others) if (!(await lookupUser(m))) missing.push(`@${m}`);
+      if (missing.length) throw new Error(`Not registered: ${missing.join(", ")}. Nothing was sent.`);
 
-  program
-    .command("group-send <groupName> <message>")
-    .description("Send an E2EE message to a group using your Sender Key")
-    .action(async (groupName, message) => {
-      try {
-        // 1. Load the group state
-        const group = loadGroup(groupName);
-        if (!group) throw new Error("Group not found locally.");
+      const id = randomBytes(16).toString("hex");
+      const state = { op: "state" as const, groupId: id, name: groupName, creator: me, members: all, version: 1 };
+      console.log(`Creating group "${groupName}" with ${others.length} other member(s)...`);
+      const failed = await fanOut(privateKey, others, groupPayload(me, state));
+      if (failed.length === others.length) throw new Error(`Could not invite anyone: ${failed.join(", ")}`);
 
-        // 2. Derive the current MessageKey and the NextChainKey (The Ratchet)
-        // We use the current chainKey as the entropy source
-        const currentChainKey = Buffer.from(group.myChainKey, 'hex');
-        
-        const { messageKey, nextChainKey } = nextKey(currentChainKey);
+      const store = loadGroupStore();
+      store.groups[groupKey(meAddress, id)] = {
+        id, name: groupName, creator: me, members: all, version: 1, me, meAddress,
+        status: "active", joinedAt: Date.now(), leftAt: null, departed: {},
+      };
+      saveGroupStore(store);
 
-        // 3. Encrypt the message SYMMETRICALLY (AES-256-GCM)
-        const iv = randomBytes(16);
-        const cipher = createCipheriv('aes-256-gcm', messageKey, iv);
-        
-        // We encrypt the "Double Envelope" (text + senderId)
-        const payload = JSON.stringify({
-          text: message,
-          senderId: group.creator,
-          createdAt: Date.now()
-        });
-
-        let ciphertext = cipher.update(payload, 'utf8', 'hex');
-        ciphertext += cipher.final('hex');
-        const authTag = cipher.getAuthTag().toString('hex');
-
-        // Combine IV, ciphertext, and tag into a single string
-        const encryptedBlob = `${iv.toString('hex')}:${authTag}:${ciphertext}`;
-
-        // 4. Sign the blob with your Group Signing Key
-        // This proves YOU sent it to the group
-        const signature = EthCrypto.sign(group.mySigningKey, EthCrypto.hash.keccak256(encryptedBlob));
-
-        // 5. Update local group state (Save the ratchet)
-        group.myChainKey = nextChainKey.toString('hex');
-        saveGroup(groupName, group);
-
-        // 6. POST to the group's blinded inbox
-        await fetch(`${API_BASE_URL}/cli/send`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            recipientHash: group.groupInboxId,
-            message: encryptedBlob,
-            signature: signature,
-            senderId: group.creator // So members know which chain to use to decrypt
-          }),
-        });
-
-        console.log(`✅ Group message sent to "${groupName}"`);
-      } catch (error: any) {
-        console.error("❌ Group send failed:", error.message);
+      console.log(`✅ Group "${groupName}" created (id ${id.slice(0, 8)}). Members: ${all.map((m) => `@${m}`).join(", ")}`);
+      if (failed.length) {
+        console.log(`⚠️  Could not invite: ${failed.join(", ")}`);
+        process.exitCode = 1;
       }
-    });
+    } catch (error: any) {
+      fail(error);
+    }
+  });
 
-  program
-    .command("leave-group <groupName>")
-    .description("Leave a group and notify members to rotate keys")
-    .action(async (groupName) => {
-      try {
-        const group = loadGroup(groupName);
-        if (!group) throw new Error("You are not in this group.");
+// --- COMMAND: Send to Group ---
+program
+  .command("group-send <group> <message>")
+  .description("Send an encrypted message to every member of a group (name or id)")
+  .option("-k, --key <privateKey>", "Private key (or set OPENINDEX_PRIVATE_KEY)")
+  .action(async (groupQuery, message, options) => {
+    try {
+      const privateKey = getPrivateKey(options);
+      if (!message || message.length > MAX_GROUP_TEXT) throw new Error(`Messages are 1-${MAX_GROUP_TEXT} characters.`);
+      const meAddress = new ethers.Wallet(privateKey).address.toLowerCase();
+      const group = resolveActiveGroup(loadGroupStore(), meAddress, groupQuery);
+      await assertOwnKey(privateKey, group.me);
 
-        // 1. Notify the group (Blinded inbox)
-        const leaveNotice = JSON.stringify({
-          type: "GROUP_LEAVE",
-          groupId: groupName,
-          senderId: group.creator
-        });
+      const recipients = group.members.filter((m) => m !== group.me);
+      if (!recipients.length) throw new Error(`Nobody else is left in "${group.name}".`);
+      const failed = await fanOut(privateKey, recipients, groupPayload(group.me, { op: "message", groupId: group.id, text: message }));
+      if (failed.length === recipients.length) throw new Error(`Could not deliver to anyone: ${failed.join(", ")}`);
 
-        // We sign the notice so members know it's a real request
-        const signature = EthCrypto.sign(group.mySigningKey, EthCrypto.hash.keccak256(leaveNotice));
-
-        await fetch(`${API_BASE_URL}/cli/send`, {
-          method: "POST",
-          body: JSON.stringify({
-            recipientHash: group.groupInboxId,
-            message: leaveNotice, // Some implementations encrypt this, some keep it as metadata
-            signature: signature
-          })
-        });
-
-        deleteGroup(groupName);
-
-        console.log(`👋 You have left "${groupName}".`);
-      } catch (error: any) {
-        console.error("❌ Leave failed:", error.message);
+      console.log(`✅ Sent to ${recipients.length - failed.length} member(s) of "${group.name}"`);
+      if (failed.length) {
+        console.log(`⚠️  Not delivered to: ${failed.join(", ")}`);
+        process.exitCode = 1;
       }
-    });
+    } catch (error: any) {
+      fail(error);
+    }
+  });
+
+// --- COMMAND: Leave Group ---
+program
+  .command("leave-group <group>")
+  .description("Leave a group: members stop sending to you once they read their inbox")
+  .option("-k, --key <privateKey>", "Private key (or set OPENINDEX_PRIVATE_KEY)")
+  .action(async (groupQuery, options) => {
+    try {
+      const privateKey = getPrivateKey(options);
+      const meAddress = new ethers.Wallet(privateKey).address.toLowerCase();
+      const store = loadGroupStore();
+      const group = resolveActiveGroup(store, meAddress, groupQuery);
+      await assertOwnKey(privateKey, group.me);
+
+      const recipients = group.members.filter((m) => m !== group.me);
+      const failed = await fanOut(privateKey, recipients, groupPayload(group.me, { op: "leave", groupId: group.id }));
+
+      group.status = "left";
+      group.leftAt = Date.now();
+      saveGroupStore(store);
+
+      console.log(`👋 You have left "${group.name}".`);
+      if (failed.length) {
+        console.log(`⚠️  Could not notify: ${failed.join(", ")} — they may keep sending you messages, which you will ignore.`);
+        process.exitCode = 1;
+      }
+    } catch (error: any) {
+      fail(error);
+    }
+  });
+
+// --- COMMAND: List Groups ---
+program
+  .command("groups")
+  .description("List the groups on this machine (only those of your key with -k or OPENINDEX_PRIVATE_KEY)")
+  .option("-k, --key <privateKey>", "Private key (or set OPENINDEX_PRIVATE_KEY)")
+  .action((options) => {
+    try {
+      const key = options.key || process.env.OPENINDEX_PRIVATE_KEY;
+      const meAddress = key ? new ethers.Wallet(key).address.toLowerCase() : null;
+      const groups = Object.values(loadGroupStore().groups).filter((g) => !meAddress || g.meAddress === meAddress);
+      if (!groups.length) {
+        console.log("No groups yet. Create one with create-group, or run get-messages to receive invitations.");
+        return;
+      }
+      for (const g of groups.sort((a, b) => a.name.localeCompare(b.name))) {
+        const status = g.status === "active" ? "" : ` (${g.status})`;
+        console.log(`${g.id.slice(0, 8)}  "${g.name}"${status} — by @${g.creator}, you are @${g.me}`);
+        console.log(`          members: ${g.members.map((m) => `@${m}`).join(", ")}`);
+      }
+    } catch (error: any) {
+      fail(error);
+    }
+  });
 
 program.parse(process.argv);

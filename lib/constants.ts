@@ -1,4 +1,5 @@
-export const API_BASE_URL = "https://chat.openindex.ai/api";
+// OPENINDEX_API_URL points the CLI at another server (local development, tests)
+export const API_BASE_URL = (process.env.OPENINDEX_API_URL || "https://chat.openindex.ai/api").replace(/\/+$/, "");
 
 // Chain configurations
 export const CHAIN_CONFIGS = {

@@ -29,17 +29,22 @@ node dist/index.js <command> [options]
 npm install
 ```
 
-**Note:** There are no tests or linting configured. The project uses `"type": "module"` (ES modules).
+### Test
+```bash
+npm test   # node:test via tsx: test/groups.test.ts (group rules) + test/e2e.test.ts (real CLI processes against an in-memory /api/cli server)
+```
+
+No linting is configured. The project uses `"type": "module"` (ES modules). Only `index.ts` and `lib/` are built (`tsconfig.json` `include`); `dist/` is gitignored and built on `prepublishOnly`.
 
 ## Architecture
 
 ### File Structure
 
-- `index.ts` — Main CLI application (~970 lines). All Commander.js commands are registered on a single `program` instance. Contains wallet operations, transaction sending, message encryption/decryption, user registration, and group management.
+- `index.ts` — Main CLI application (~1100 lines). All Commander.js commands are registered on a single `program` instance. Contains wallet operations, transaction sending, message encryption/decryption, user registration, and group management.
 - `lib/constants.ts` — Chain configs (RPC URLs, chain IDs) and `API_BASE_URL`
-- `lib/helpers.ts` — `hashUsername()` and `hashGroupId()` (SHA-256 hashing for blinded inboxes)
-- `lib/group.ts` — Group messaging: `nextKey()` (HMAC-SHA256 ratchet) and `redistributeKeys()` (key rotation via E2EE)
-- `lib/local.ts` — Local group data persistence in `~/.openindex/groups.json` (chmod 600). Functions: `saveGroup()`, `loadGroup()`, `deleteGroup()`
+- `lib/helpers.ts` — `hashUsername()` (SHA-256 of the lowercased username = inbox id)
+- `lib/envelope.ts` — the signed 1:1 envelope every message uses: `lookupUser()` (cached), `seal()`, `post()`, `fetchInbox()`, `openEnvelope()` (decrypt + verify the signature against `senderId`'s registered key)
+- `lib/groups.ts` — groups v2: payload parsing, the pure state rules `applyGroupOp()` and the local store `~/.openindex/groups-v2.json` (0600)
 - `tokens.json` — Token registry mapping symbols (USDC, USDT, etc.) to contract addresses per chain
 
 ### Key Patterns
@@ -74,15 +79,20 @@ Signed requests: `ethers.Wallet.signMessage` over the string shown, `timestamp` 
 3. Signed by sender with `ethers.Wallet.signMessage`
 4. Recipient identified by `SHA-256(username)` (blinded inbox)
 
-**Group messages (symmetric, Sender Keys protocol):**
-1. Creator generates a `chainKey` and distributes it to members via E2EE (each member gets it encrypted with their public key)
-2. Messages encrypted with AES-256-GCM using keys derived from HMAC-SHA256 ratchet (`lib/group.ts:nextKey`)
-3. When a member leaves, remaining members rotate to a fresh `chainKey` (`lib/group.ts:redistributeKeys`)
-4. Group state stored locally in `~/.openindex/groups.json`
+Receivers verify every message: the signature must recover the address of `senderId`'s registered public key, else it is dropped (and counted as forged). `send-message` refuses a key that is not the sender's.
+
+**Group messages (v2, pairwise fan-out; `lib/groups.ts`):**
+1. Every group operation is a 1:1 envelope to each member whose inner JSON is `{ type: "group", v: 2, groupId, op, senderId, createdAt, ... }`; there is no shared key and no group inbox. Old clients skip DMs that carry a `type`.
+2. `op: "state"` (name, creator, members, version) only counts when sent by the creator; the first one creates the group locally, later ones need a higher version (reserved for add/remove). A group id (32 random hex) never changes creator.
+3. `op: "message"` and `op: "leave"` only count from current members. A leave is remembered with its server arrival time (`departed`), so earlier posts stay in the history.
+4. The server returns the whole inbox every time, so `get-messages` re-applies everything idempotently: member lists first, then the rest in server order; output newest first.
+5. Groups are stored per identity (`meAddress:groupId`) in `~/.openindex/groups-v2.json`; names may repeat, ids may be abbreviated to 6+ characters. Max 50 members.
+6. v1 (Sender Keys, `~/.openindex/groups.json`) was removed in 1.2.0: it could not decrypt (the server drops `senderId`), its setup and leave messages were unauthenticated, and its key rotation called routes that do not exist.
 
 ### Environment Variables
 
 - `OPENINDEX_PRIVATE_KEY` — Pre-set private key (avoids `-k` flag on every command)
+- `OPENINDEX_API_URL` — API base (default `https://chat.openindex.ai/api`; read at startup, so set it in the environment, not `.env`)
 - `ETH_RPC_URL` — Ethereum RPC (default: Cloudflare)
 - `BASE_RPC_URL` — Base RPC (default: mainnet.base.org)
 - `BSC_RPC_URL` — BSC RPC (default: bsc-dataseed.binance.org)

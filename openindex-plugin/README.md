@@ -47,6 +47,7 @@ change to the CLI is required.
 | `/group-create <name> <members...>` | Create a group | `create-group` |
 | `/group-send <name> <message>` | Message a group | `group-send` |
 | `/group-leave <name>` | Leave a group | `leave-group` |
+| `/groups` | List your groups | `groups` |
 | `/pay <@user\|0x> <amount> [TOKEN] [--chain]` | Send crypto (asks to confirm) | `send-eth` / `send-token` |
 | `/balance <address> [--chain]` | Check a balance | `balance` |
 

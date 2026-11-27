@@ -1,5 +1,7 @@
 {
   // Visit https://aka.ms/tsconfig to read more about this file
+  // Only the CLI is built into dist/ (and published); tests run from source with tsx
+  "include": ["index.ts", "lib/**/*.ts"],
   "compilerOptions": {
     // File Layout
     "rootDir": ".",
