@@ -40,6 +40,7 @@ change to the CLI is required.
 | `/inbox [user]` | Fetch + decrypt your messages | `get-messages` |
 | `/register <username>` | Register a username | `register` |
 | `/profile <description>` | Set your profile description | `set-user` |
+| `/avatar <https-url>` | Set your profile picture | `set-avatar` |
 | `/whoami [user]` | Show a profile | `get-user` |
 | `/search <query>` | Find users | `search` |
 | `/roulette` | Random user to chat with | `roulette` |

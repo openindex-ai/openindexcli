@@ -54,14 +54,17 @@ npm install
 
 Base URL: `https://chat.openindex.ai/api` (defined in `lib/constants.ts`)
 
-All API routes use the `/api/` prefix after the base:
-- `GET /api/user/{username}` — Fetch user's address, public key, description
-- `POST /api/user/{username}` — Update user description (signed)
-- `POST /api/register` — Register username with address & public key
-- `GET /api/search?q={query}&limit={n}` — Search users (BM25 + semantic)
-- `GET /api/roulette` — Random active username
-- `POST /api/send` — Send blinded message to inbox
-- `GET /api/messages/{inboxId}` — Fetch messages from blinded inbox
+`API_BASE_URL` already ends in `/api`, so call sites append `/cli/...` (e.g. `${API_BASE_URL}/cli/user/alice`); never add another `/api`. Routes (served by the openindexchat app):
+- `GET /cli/user/{username}` — Fetch user's address, public key, description, avatarUrl
+- `POST /cli/user/{username}` — Update user description (signed: `set-user:{username}:{description}:{timestamp}`)
+- `POST /cli/update-avatar` — Set avatarUrl, https only (signed: `set-avatar:{username}:{avatarUrl}:{timestamp}`)
+- `POST /cli/register` — Register username with address & public key
+- `GET /cli/search?q={query}&limit={n}` — Search users (BM25 + semantic)
+- `GET /cli/roulette` — Random active username
+- `POST /cli/send` — Send blinded message to inbox
+- `GET /cli/messages/{inboxId}` — Fetch messages from blinded inbox
+
+Signed requests: `ethers.Wallet.signMessage` over the string shown, `timestamp` in ms, accepted for 5 minutes, verified against the registered address.
 
 ### Messaging Protocol
 

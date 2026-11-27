@@ -74,6 +74,7 @@ Users can use short symbols instead of contract addresses:
 ```bash
 register <username|@username>                   # Register username with public key
 set-user <username> <description>               # Update profile description
+set-avatar <username> <https-url>               # Set profile picture (signed)
 get-user <username>                             # Retrieve public info for a username
 search <query> [-l <limit>]                     # Search users by username/description
 roulette                                        # Get a random username to chat with

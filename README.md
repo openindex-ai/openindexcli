@@ -68,6 +68,7 @@ npx @openindex/openindexcli --chain base send-token USDC @alice 100
 ```bash
 npx @openindex/openindexcli register <username>                        # Register username with public key
 npx @openindex/openindexcli set-user <username> <description>          # Update profile description
+npx @openindex/openindexcli set-avatar <username> <https-url>          # Set your profile picture
 npx @openindex/openindexcli get-user <username>                        # Get public info for a username
 npx @openindex/openindexcli search <query> [-l <limit>]                # Search users by username/description
 npx @openindex/openindexcli roulette                                   # Get a random username to chat with

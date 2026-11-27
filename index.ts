@@ -452,6 +452,9 @@ program
       if(data.description) {
         console.log(`💬 Description: ${data.description}`);
       }
+      if(data.avatarUrl) {
+        console.log(`🖼️  Avatar:     ${data.avatarUrl}`);
+      }
       console.log(`📍 Address:    ${data.address || 'N/A'}`);
       console.log(`🔑 Public Key: ${data.publicKey || 'N/A'}`);
     } catch (error: any) {
@@ -495,6 +498,59 @@ program
         console.log("✅ Profile Updated!");
         console.log(`   Username:    @${normalizedUsername}`);
         console.log(`   Description: ${description}`);
+      } else {
+        console.error(`❌ Update Failed (${response.status}):`, result.error || result);
+      }
+    } catch (error: any) {
+      console.error("❌ Error:", error.message);
+    }
+  });
+
+// --- COMMAND: Set Avatar ---
+program
+  .command("set-avatar <username> <url>")
+  .description("Set your profile picture to an https image URL (requires signature for authorization)")
+  .option("-k, --key <privateKey>", "Private key (or set OPENINDEX_PRIVATE_KEY)")
+  .action(async (username, url, options) => {
+    try {
+      let parsed: URL;
+      try {
+        parsed = new URL(url);
+      } catch {
+        throw new Error(`"${url}" is not a valid URL.`);
+      }
+      if (parsed.protocol !== "https:") throw new Error("The avatar URL must start with https://");
+
+      const privateKey = getPrivateKey(options);
+      const normalizedUsername = normalizeUsername(username);
+      const wallet = new ethers.Wallet(privateKey);
+
+      // Signed like set-user; the server checks it against the registered address
+      const timestamp = Date.now();
+      const message = `set-avatar:${normalizedUsername}:${url}:${timestamp}`;
+      const signature = await wallet.signMessage(message);
+
+      console.log(`🖼️  Updating avatar for @${normalizedUsername}...`);
+
+      const response = await fetch(`${API_BASE_URL}/cli/update-avatar`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          username: normalizedUsername,
+          avatarUrl: url,
+          timestamp: timestamp,
+          signature: signature,
+        }),
+      });
+
+      const result = await response.json().catch(() => ({}));
+
+      if (response.ok) {
+        console.log("✅ Avatar Updated!");
+        console.log(`   Username: @${normalizedUsername}`);
+        console.log(`   Avatar:   ${url}`);
       } else {
         console.error(`❌ Update Failed (${response.status}):`, result.error || result);
       }
