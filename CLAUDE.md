@@ -36,6 +36,8 @@ npm test   # node:test via tsx: test/groups.test.ts (group rules) + test/e2e.tes
 
 No linting is configured. The project uses `"type": "module"` (ES modules). Only `index.ts` and `lib/` are built (`tsconfig.json` `include`); `dist/` is gitignored and built on `prepublishOnly`.
 
+Agent skills: `openindexlite/SKILL.md` (ClawHub), `openindex/SKILL.md` and its copy `openindex-plugin/skills/openindex-cli/SKILL.md`. On every release bump the pinned `@openindex/openindexcli@<version>` in all three; `test/skill.test.ts` fails until they match `package.json`. It also keeps the description a double-quoted string that discloses what goes to chat.openindex.ai, and keeps `-k` out of the examples, because registry scanners flag unpinned `npx`, undisclosed outbound data and keys on the command line.
+
 ## Architecture
 
 ### File Structure
