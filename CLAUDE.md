@@ -43,6 +43,7 @@ No linting is configured. The project uses `"type": "module"` (ES modules). Only
 - `index.ts` — Main CLI application (~1100 lines). All Commander.js commands are registered on a single `program` instance. Contains wallet operations, transaction sending, message encryption/decryption, user registration, and group management.
 - `lib/constants.ts` — Chain configs (RPC URLs, chain IDs) and `API_BASE_URL`
 - `lib/helpers.ts` — `hashUsername()` (SHA-256 of the lowercased username = inbox id)
+- Usernames are case-insensitive end to end: the server keys `cli_users` by `toLowerCase()` (openindexchat `canonicalUsername`), `normalizeUsername()` strips `@` and lowercases, `lookupUser()` and `openEnvelope()` lowercase, and `parseGroupOp()` lowercases creator and members (older clients sent names as typed)
 - `lib/envelope.ts` — the signed 1:1 envelope every message uses: `lookupUser()` (cached), `seal()`, `post()`, `fetchInbox()`, `openEnvelope()` (decrypt + verify the signature against `senderId`'s registered key)
 - `lib/groups.ts` — groups v2: payload parsing, the pure state rules `applyGroupOp()` and the local store `~/.openindex/groups-v2.json` (0600)
 - `tokens.json` — Token registry mapping symbols (USDC, USDT, etc.) to contract addresses per chain
@@ -63,7 +64,7 @@ Base URL: `https://chat.openindex.ai/api` (defined in `lib/constants.ts`)
 - `GET /cli/user/{username}` — Fetch user's address, public key, description, avatarUrl
 - `POST /cli/user/{username}` — Update user description (signed: `set-user:{username}:{description}:{timestamp}`)
 - `POST /cli/update-avatar` — Set avatarUrl, https only (signed: `set-avatar:{username}:{avatarUrl}:{timestamp}`)
-- `POST /cli/register` — Register username with address & public key
+- `POST /cli/register` — Register username with address & public key; the server stores it lowercase and answers `{ success, username }` (taken = 400)
 - `GET /cli/search?q={query}&limit={n}` — Search users (BM25 + semantic)
 - `GET /cli/roulette` — Random active username
 - `POST /cli/send` — Send blinded message to inbox

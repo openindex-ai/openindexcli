@@ -72,11 +72,14 @@ export function parseGroupOp(p: Record<string, unknown>): GroupOp | null {
   if (typeof groupId !== 'string' || !GROUP_ID_RE.test(groupId)) return null;
   switch (p.op) {
     case 'state': {
-      const { name, creator, members, version } = p;
+      const { name, version } = p;
       if (typeof name !== 'string' || !validGroupName(name)) return null;
-      if (typeof creator !== 'string' || !validUsername(creator)) return null;
-      if (!Array.isArray(members) || members.length < 2 || members.length > MAX_GROUP_MEMBERS) return null;
-      if (!members.every((m): m is string => typeof m === 'string' && validUsername(m))) return null;
+      if (typeof p.creator !== 'string' || !validUsername(p.creator)) return null;
+      if (!Array.isArray(p.members) || p.members.length < 2 || p.members.length > MAX_GROUP_MEMBERS) return null;
+      if (!p.members.every((m): m is string => typeof m === 'string' && validUsername(m))) return null;
+      // Usernames are case-insensitive: compare them lowercase (a list naming "Bob" and "bob" is a duplicate)
+      const creator = p.creator.toLowerCase();
+      const members = (p.members as string[]).map((m) => m.toLowerCase());
       if (new Set(members).size !== members.length || !members.includes(creator)) return null;
       if (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 1) return null;
       return { op: 'state', groupId, name, creator, members, version };
@@ -204,10 +207,22 @@ export function resolveActiveGroup(store: GroupStore, meAddress: string, query: 
 const configDir = () => path.join(os.homedir(), '.openindex');
 const storePath = () => path.join(configDir(), 'groups-v2.json');
 
+/** Records saved by 1.2.0 kept names as typed; usernames are compared lowercase since 1.2.1. */
+function lowercaseNames(g: GroupRecord) {
+  g.creator = g.creator.toLowerCase();
+  g.me = g.me.toLowerCase();
+  g.members = [...new Set(g.members.map((m) => m.toLowerCase()))];
+  g.departed = Object.fromEntries(Object.entries(g.departed).map(([m, at]) => [m.toLowerCase(), at]));
+}
+
 export function loadGroupStore(): GroupStore {
   try {
     const parsed = JSON.parse(fs.readFileSync(storePath(), 'utf8'));
-    if (parsed && parsed.v === 2 && parsed.groups && typeof parsed.groups === 'object') return parsed as GroupStore;
+    if (parsed && parsed.v === 2 && parsed.groups && typeof parsed.groups === 'object') {
+      const store = parsed as GroupStore;
+      for (const g of Object.values(store.groups)) lowercaseNames(g);
+      return store;
+    }
   } catch {
     // missing or unreadable: start empty
   }

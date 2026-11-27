@@ -28,6 +28,11 @@ test('parseGroupOp accepts the payloads groupPayload builds and rejects malforme
   assert.equal(parseGroupOp({ ...groupPayload('bob', { op: 'leave', groupId: ID }), op: 'kick' }), null);
 });
 
+test('member names are compared lowercase', () => {
+  assert.deepEqual(parseGroupOp(groupPayload('Alice', state({ creator: 'Alice', members: ['Alice', 'BOB', 'carol'] }))), state());
+  assert.equal(parseGroupOp(groupPayload('alice', state({ members: ['alice', 'Bob', 'bob'] }))), null, 'case variants are duplicates');
+});
+
 test('only the creator can create a group, and only for its members', () => {
   const store = empty();
   assert.equal(applyGroupOp(store, asCarol('mallory', 1), state()).kind, 'ignored', 'list claiming alice, sent by mallory');

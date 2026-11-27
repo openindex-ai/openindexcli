@@ -37,12 +37,14 @@ function startServer(): Promise<{ server: Server; url: string }> {
     const [, api, cli, route, arg] = url.pathname.split('/');
     if (api !== 'api' || cli !== 'cli') return send(404, { error: 'not found' });
     if (req.method === 'POST' && route === 'register') {
-      if (users.has(body.username)) return send(400, { error: `Username "${body.username}" already taken` });
-      users.set(body.username, { username: body.username, publicKey: body.publicKey, address: body.address });
-      return send(200, { success: true });
+      // Like registerCliUser: names are stored lowercase (canonicalUsername), so case variants are taken
+      const username = String(body.username).toLowerCase();
+      if (users.has(username)) return send(400, { error: `Username "${username}" already taken` });
+      users.set(username, { username, publicKey: body.publicKey, address: body.address });
+      return send(200, { success: true, username });
     }
     if (req.method === 'GET' && route === 'user') {
-      const u = users.get(decodeURIComponent(arg ?? ''));
+      const u = users.get(decodeURIComponent(arg ?? '').toLowerCase());
       return u ? send(200, u) : send(404, { error: 'User not found' });
     }
     if (req.method === 'POST' && route === 'send') {
@@ -224,6 +226,27 @@ test('bob leaves: the others stop sending to him, his history stays, nothing re-
   assert.match((await cli(bob, 'groups')).out, /"team" \(left\)/);
   const again = await cli(bob, 'group-send', 'team', 'still here?');
   assert.match(again.out, /You are no longer in "team"/);
+});
+
+test('usernames are case-insensitive: one owner per spelling, and old clients\' mixed case still matches', async () => {
+  const dave = person('Dave');
+  let r = await cli(dave, 'register', 'Dave');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /Username: @dave/);
+  r = await cli(mallory, 'register', 'DAVE');
+  assert.match(r.out, /Registration Failed \(400\).*already taken/s);
+  r = await cli(alice, 'send-message', 'Alice', '@DAVE', 'hi dave');
+  assert.equal(r.code, 0, r.out);
+  assert.match((await cli(dave, 'get-messages', 'dave')).out, /From alice:\n> hi dave/);
+  // A group list from a client that kept the names as typed (1.2.0), signed by alice
+  const { groupPayload } = await import('../lib/groups.js');
+  const id = 'c'.repeat(32);
+  await forge(alice.key, 'dave', groupPayload('Alice', { op: 'state', groupId: id, name: 'caps', creator: 'Alice', members: ['Alice', 'Dave', 'Carol'], version: 1 }));
+  await forge(alice.key, 'dave', groupPayload('ALICE', { op: 'message', groupId: id, text: 'shouting' }));
+  const m = await cli(dave, 'get-messages', 'Dave');
+  assert.match(m.out, /\[caps\] 📥 @alice added you to group "caps"/);
+  assert.match(m.out, /\[caps\] From alice:\n> shouting/);
+  assert.doesNotMatch(m.out, /Ignored/);
 });
 
 test('reading twice gives the same output', async () => {

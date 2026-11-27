@@ -22,7 +22,8 @@ export interface RegisteredUser {
 const users = new Map<string, Promise<RegisteredUser | null>>();
 
 /** Registered user by exact username (no leading @), cached for this run; null when not registered. */
-export function lookupUser(username: string): Promise<RegisteredUser | null> {
+export function lookupUser(name: string): Promise<RegisteredUser | null> {
+  const username = name.toLowerCase(); // names are case-insensitive; the server stores them lowercase
   let user = users.get(username);
   if (!user) {
     user = (async () => {
@@ -104,8 +105,9 @@ export async function openEnvelope(privateKey: string, msg: InboxMessage): Promi
     return { kind: 'unreadable', id };
   }
 
-  const senderId = payload.senderId;
-  if (typeof senderId !== 'string' || !senderId) return { kind: 'unreadable', id };
+  if (typeof payload.senderId !== 'string' || !payload.senderId) return { kind: 'unreadable', id };
+  // Older clients sent the name as typed; compare it the way the server stores it
+  const senderId = payload.senderId.toLowerCase();
 
   const sender = await lookupUser(senderId);
   let recovered: string;

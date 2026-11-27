@@ -41,9 +41,10 @@ function resolveTokenAddress(tokenInput: string, chain: ChainKey): string {
   return address;
 }
 
-// Function to normalize username (remove leading @)
+// Usernames are case-insensitive (the inbox id hashes the lowercase name, and the server stores names
+// lowercase): drop a leading @ and lowercase, so group membership and sender checks compare equal
 function normalizeUsername(username: string): string {
-  return username.startsWith('@') ? username.slice(1) : username;
+  return (username.startsWith('@') ? username.slice(1) : username).toLowerCase();
 }
 
 // Function to resolve username to Ethereum address
@@ -101,7 +102,7 @@ const program = new Command();
 program
   .name("openindexcli")
   .description("OpenIndex CLI for end-to-end encrypted messaging and crypto transfers")
-  .version("1.2.0")
+  .version("1.2.1")
   .option("--chain <chain>", "Blockchain to use (eth, base, bsc)", "eth");
 
 // --- COMMAND: List Chains ---
@@ -666,10 +667,11 @@ program
       const result = await response.json();
 
       if (response.ok) {
+        const registered = typeof result.username === "string" ? result.username : normalizedUsername;
         console.log("✅ Registration Successful!");
-        console.log(`   Username: @${normalizedUsername}`);
+        console.log(`   Username: @${registered}`);
         console.log(`   Address: ${address}`);
-        console.log("\n💡 Now you can receive crypto and messages using @" + normalizedUsername);
+        console.log("\n💡 Now you can receive crypto and messages using @" + registered);
       } else {
         console.error(`❌ Registration Failed (${response.status}):`, result);
       }
