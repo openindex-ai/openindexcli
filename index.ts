@@ -98,7 +98,7 @@ const program = new Command();
 program
   .name("openindexcli")
   .description("OpenIndex CLI for end-to-end encrypted messaging and crypto transfers")
-  .version("1.0.10")
+  .version("1.1.0")
   .option("--chain <chain>", "Blockchain to use (eth, base, bsc)", "eth");
 
 // --- COMMAND: List Chains ---
